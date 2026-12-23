@@ -122,12 +122,26 @@ export function useActiveOrg(): ActiveOrg | null {
 }
 
 /**
+ * O id da organização ativa, SEM exigir o provider: telas que também renderizam
+ * isoladas (testes, prévias) leem `null` em vez de lançar como `useActiveOrg`.
+ * Quem consome desabilita a consulta quando é `null`.
+ */
+export function useOrgIdDaOrgAtiva(): string | null {
+  return useContext(Ctx)?.activeOrg?.orgId ?? null;
+}
+
+/**
  * Os módulos opcionais ligados, para a tela decidir o que OFERECER. Não lança
  * fora do provider: devolve vazio, e o que depende de módulo fica escondido —
  * oferecer a menos é o lado seguro (#3881).
  */
 export function useModulosLigados(): readonly string[] {
   return useContext(Ctx)?.activeOrg?.modulos_ligados ?? [];
+}
+
+/** As capacidades da organização (`telefonia`, …), com o mesmo lado seguro de `useModulosLigados`. */
+export function useCapacidadesLigadas(): readonly string[] {
+  return useContext(Ctx)?.activeOrg?.capacidades_ligadas ?? [];
 }
 
 /**
@@ -147,6 +161,8 @@ const ACTION_MIN_ROLE: Record<string, Role> = {
   "pipeline.view": "viewer",
   "pipeline.create": "manager",
   "pipeline.move_card": "agent",
+  // O piso de `POST /api/v1/vendas` (`requireRole("agent")`).
+  "vendas.registrar": "agent",
   "team.invite": "admin",
   "team.change_role": "admin",
   "settings.write": "admin",

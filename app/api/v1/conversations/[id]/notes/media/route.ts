@@ -31,6 +31,7 @@ import { lerCorpoComTeto } from "@/lib/api/corpo-com-teto";
 import { resolveAuthDual, tetoDeEscritaDoToken } from "@/lib/api/auth-dual";
 import { IDIOMA_PADRAO } from "@/lib/i18n/idiomas";
 import { extFromMime, MAX_MEDIA_BYTES } from "@/lib/messaging/media/types";
+import { tipoCanonico } from "@/lib/messaging/media/tipo-canonico";
 import { validateOutboundMedia } from "@/lib/messaging/media/upload-validation";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { traduzir } from "@/lib/i18n/dicionario";
@@ -57,10 +58,9 @@ export async function POST(req: NextRequest, ctx: RouteCtx): Promise<Response> {
     scope: "mcp:write",
   });
   if (!authz.ok) return authz.response;
-  // Fora de PUBLIC_PATHS hoje: o proxy recusa Bearer sem cookie antes daqui.
-  // O teto é defesa em profundidade e passa a valer no dia em que a rota
-  // entrar na lista — mesmo teto das irmãs que já aplicam sobre
-  // resolveAuthDual. Anexo de nota é escrita real no bucket.
+  // Está em PUBLIC_PATHS: o Bearer chega ao handler, e o teto de escrita do
+  // token é o único que conta as chamadas dele (sem o teto daqui não há
+  // contagem a montante). Anexo de nota é escrita real no bucket.
   const teto = await tetoDeEscritaDoToken(authz, "conversation_notes", requestId);
   if (teto) return teto;
   const t = (texto: string) => traduzir(texto, authz.idioma ?? IDIOMA_PADRAO);
@@ -92,7 +92,7 @@ export async function POST(req: NextRequest, ctx: RouteCtx): Promise<Response> {
     return fail("validation_failed", t("Campo 'file' (multipart) obrigatório."), 422, { requestId });
   }
 
-  const mime = file.type || "application/octet-stream";
+  const mime = tipoCanonico(file.type);
   const verdict = validateOutboundMedia(mime, file.size);
   if (!verdict.ok) {
     const status = verdict.code === "payload_too_large" ? 413 : verdict.code === "unsupported_media_type" ? 415 : 422;

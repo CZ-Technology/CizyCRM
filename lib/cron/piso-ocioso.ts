@@ -64,7 +64,7 @@
 import type pg from "pg";
 
 import { getRequestPool } from "@/lib/agent-engine/db/request-pool";
-import { CANAIS_QUE_RESPONDEM_ANTES } from "@/lib/channels/capabilities";
+import { CANAIS_RETOMADOS_PELO_REPLAY } from "@/lib/channels/capabilities";
 import { logger } from "@/lib/logger";
 
 /** Os recursos cujo cron pode ficar ocioso sem que a organização perca nada. */
@@ -74,6 +74,8 @@ export const RECURSOS_DO_CRON = [
   "historico",
   "agenda_google",
   "agenda_google_push",
+  "confirmacao_de_presenca",
+  "agenda_microsoft",
   "webhook_replay",
   "followup",
   "followup_silencio",
@@ -90,6 +92,9 @@ export const RECURSOS_DO_CRON = [
   "mcp_a_revogar",
   "lembrete_de_tarefa",
   "lembrete_de_agenda",
+  "roteamento",
+  "catalogo_do_feed",
+  "cadencias",
 ] as const;
 export type RecursoDoCron = (typeof RECURSOS_DO_CRON)[number];
 
@@ -145,8 +150,8 @@ const TETO_DA_LEITURA_MS = 2_000;
  *   filas do replay: a transitória do canal por QR e a entrada aceita que
  *   respondeu antes de processar (`received` com `valid_signature`, na janela de
  *   6 h de `reprocessar-entradas-aceitas.ts`, sem o corte de 5 min). Esta segunda
- *   filtra o provider, pelo parâmetro `$1` (`CANAIS_QUE_RESPONDEM_ANTES`, sem
- *   escrever o nome): a captação por webhook e a loja também gravam `received`
+ *   filtra o provider, pelo parâmetro `$1` (`CANAIS_RETOMADOS_PELO_REPLAY`: os
+ *   que respondem antes e o oficial da Meta, #6301; sem escrever o nome): a captação por webhook e a loja também gravam `received`
  *   com assinatura válida e nunca fecham a linha, e sem o filtro o replay
  *   rodaria a cada minuto por 6 h depois de cada lead; `followup_enrollments` com o
  *   mesmo filtro da CTE de `fn_claim_due_followup_enrollments` (status vivo,
@@ -186,6 +191,18 @@ const TETO_DA_LEITURA_MS = 2_000;
  *   em `organizations`);
  * - `canal_vigiado`, `fila_de_soneca`, `redacao_de_storage`: a condição exata
  *   da consulta da rodada.
+ *
+ * ─── O ROTEAMENTO (#3878) ──────────────────────────────────────────────────
+ *
+ * `routing-worker` era a última rota de MINUTO A MINUTO sem saída barata: cada
+ * batida fazia duas leituras no PostgREST contra `event_log` (a varredura de
+ * `processing` preso e a de `pending`) e, ociosa, recebia dois vazios. O sinal
+ * `roteamento` é a UNIÃO EXATA dessas duas varreduras: `pending` com
+ * `next_attempt_at` vencido, ou `processing` acima da janela de 5 min de
+ * `PROCESSING_STALE_MS` (`lib/routing/worker.ts`). Diferente dos outros sinais,
+ * aqui não há "mais largo que a rodada": é o mesmo predicado, porque alargar
+ * manteria a rota acordada para sempre — o `processing` de um handler normal é
+ * trabalho de OUTRO consumidor, e é justamente o que a rodada também ignora.
  *
  * Duas rodadas fazem MAIS do que a consulta principal, e o portão cobre as duas
  * (medido em `tests/invariants/piso-ocioso-retrato.test.ts`):
@@ -232,6 +249,13 @@ select
         or (google_event_id is not null and google_conflict is null)
         or google_conflict -> 'resolution' is not null
   ) as agenda_google_push,
+  exists (
+    select 1 from calendar_appointments where status in ('pending', 'confirmed')
+  ) as confirmacao_de_presenca,
+  exists (
+    select 1 from calendar_connections
+     where status = 'healthy' and provider = 'microsoft_calendar'
+  ) as agenda_microsoft,
   (
     exists (
       select 1 from webhook_events_log
@@ -322,7 +346,22 @@ select
   ) or exists (
     select 1 from agent_inbox_items
      where ref_kind = 'agenda_reminder_sender' and status = 'open'
-  ) as lembrete_de_agenda
+  ) as lembrete_de_agenda,
+  exists (
+    select 1 from event_log
+     where event_type = 'conversation.routing_requested'
+       and (
+         (status = 'pending' and (next_attempt_at is null or next_attempt_at <= now()))
+         or (status = 'processing' and updated_at <= now() - interval '5 minutes')
+       )
+  ) as roteamento,
+  exists (
+    select 1 from catalog_feed_sources where ativo = true
+  ) as catalogo_do_feed,
+  exists (
+    select 1 from modulos_instalados
+     where modulo = 'cadencias' and estado = 'ativo'
+  ) as cadencias
 `;
 
 type Retrato = { emUso: Record<RecursoDoCron, boolean>; ate: number };
@@ -373,7 +412,7 @@ async function lerRetrato(db?: BancoDoPortao): Promise<Record<RecursoDoCron, boo
   try {
     const banco = db ?? getRequestPool();
     const { rows } = await comTeto(
-      Promise.resolve(banco.query(SQL_DO_RETRATO, [[...CANAIS_QUE_RESPONDEM_ANTES]])) as Promise<{ rows: unknown[] }>,
+      Promise.resolve(banco.query(SQL_DO_RETRATO, [[...CANAIS_RETOMADOS_PELO_REPLAY]])) as Promise<{ rows: unknown[] }>,
       TETO_DA_LEITURA_MS,
     );
     return retratoCompleto(rows[0] as Record<string, unknown> | undefined);

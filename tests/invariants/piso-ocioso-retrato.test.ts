@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
-import { CANAIS_QUE_RESPONDEM_ANTES } from "@/lib/channels/capabilities";
+import { CANAIS_QUE_RESPONDEM_ANTES, CHANNEL_PROVIDER_META } from "@/lib/channels/capabilities";
 import { esquecerRetrato, recursoTemTrabalho, type RecursoDoCron } from "@/lib/cron/piso-ocioso";
 
 const pool = new pg.Pool({
@@ -46,6 +46,7 @@ const FILAS: RecursoDoCron[] = [
   "mcp_a_revogar",
   "lembrete_de_tarefa",
   "lembrete_de_agenda",
+  "roteamento",
 ];
 
 async function leitura(recurso: RecursoDoCron): Promise<boolean> {
@@ -172,6 +173,79 @@ describe("retrato do piso ocioso contra o baseline", () => {
       expect(await leitura("webhook_replay")).toBe(true);
     } finally {
       await pool.query("delete from webhook_events_log where id = any($1::uuid[])", [[aceita, captacao, velha]]);
+    }
+  });
+
+  it("entrega da Meta arquivada e não fechada acorda o webhook-replay; a recusada e a fechada não (#6301)", async () => {
+    // A rota da Meta arquiva a entrega com mensagem antes de processar, e a que
+    // ficou `received` é a que caiu no meio. Controle: sem linha aberta da Meta
+    // (instalação sem o canal, ou a recusa do contrato, que nasce `error`), o
+    // cron continua pulando a rodada como antes.
+    const aberta = randomUUID();
+    const recusada = randomUUID();
+    const inserir = (id: string, status: string) =>
+      semFk(
+        `insert into webhook_events_log (id, organization_id, provider, raw_body, valid_signature, status, received_at)
+         values ($1, $2, $3, '{}', true, $4, now() - interval '1 minute')`,
+        [id, randomUUID(), CHANNEL_PROVIDER_META, status],
+      );
+    try {
+      expect(await leitura("webhook_replay")).toBe(false);
+      await inserir(recusada, "error");
+      expect(await leitura("webhook_replay")).toBe(false);
+      await inserir(aberta, "received");
+      expect(await leitura("webhook_replay")).toBe(true);
+      await pool.query("update webhook_events_log set status = 'processed' where id = $1", [aberta]);
+      expect(await leitura("webhook_replay")).toBe(false);
+    } finally {
+      await pool.query("delete from webhook_events_log where id = any($1::uuid[])", [[aberta, recusada]]);
+    }
+  });
+
+  it("evento de roteamento na fila mantém o routing-worker acordado — o recente em `processing` não", async () => {
+    // #3878: a rota fazia DUAS leituras de `event_log` por minuto, ociosas, só
+    // para descobrir que não havia `conversation.routing_requested` a drenar.
+    // O portão tem de enxergar exatamente as duas coisas que a rodada enxerga:
+    // o `pending` vencido e o `processing` acima da janela de 5 min — e NÃO o
+    // `processing` recente, que é um handler rodando (reclamá-lo seria tirar a
+    // linha de quem está com ela).
+    const inserir = async (status: string, idade: string): Promise<string> => {
+      const id = randomUUID();
+      await semFk(
+        `insert into event_log (id, organization_id, event_type, entity_kind, status, created_at, updated_at)
+         values ($1, $2, 'conversation.routing_requested', 'conversation', $3, now() - $4::interval, now() - $4::interval)`,
+        [id, randomUUID(), status, idade],
+      );
+      return id;
+    };
+    const apagar = (id: string) => pool.query("delete from event_log where id = $1", [id]);
+
+    const concluido = await inserir("done", "1 minute");
+    try {
+      expect(await leitura("roteamento")).toBe(false);
+    } finally {
+      await apagar(concluido);
+    }
+
+    const naFila = await inserir("pending", "1 minute");
+    try {
+      expect(await leitura("roteamento")).toBe(true);
+    } finally {
+      await apagar(naFila);
+    }
+
+    const processandoAgora = await inserir("processing", "1 minute");
+    try {
+      expect(await leitura("roteamento")).toBe(false);
+    } finally {
+      await apagar(processandoAgora);
+    }
+
+    const processandoPreso = await inserir("processing", "6 minutes");
+    try {
+      expect(await leitura("roteamento")).toBe(true);
+    } finally {
+      await apagar(processandoPreso);
     }
   });
 

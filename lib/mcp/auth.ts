@@ -12,6 +12,7 @@
  *   `agent_run:<uuid>` -> vincula tool_call ao run (Spec 10)
  *   `mcp:read`         -> habilita read tools desta wave
  *   `mcp:write`        -> habilita write tools (S-13.04)
+ *   `actor:module:<publisher>/<name>` -> token de módulo conectado (spec 33, F2)
  */
 import { createHash } from "node:crypto";
 
@@ -19,6 +20,7 @@ import type { Actor } from "@/lib/api/handlers/types";
 import { registrarFalhaDeToken, tokenFailureLimited } from "@/lib/auth/rate-limit";
 import type { Role } from "@/lib/auth/types";
 import { ROLE_RANK } from "@/lib/auth/types";
+import { logger } from "@/lib/logger";
 import { ehOperante } from "@/lib/organizacao/operante";
 import { createAdminClient } from "@/lib/supabase/admin";
 
@@ -37,10 +39,29 @@ export interface McpAuthResult {
   orgSuspensa?: true;
 }
 
-/** Opção de quem valida o token: aceitar o da empresa suspensa, marcado. */
+/**
+ * Marca do token que só vale no `/api/mcp` — a emitida pelo OAuth do MCP
+ * (migration 9390). A tela de API Tokens não a grava; quem a carrega é a
+ * conexão de um aplicativo, que consentiu em usar o MCP e nada além dele.
+ */
+export const ESCOPO_SO_MCP = "aud:mcp";
+
+/** Opções de quem valida o token. */
 export interface OpcoesDoToken {
+  /** Aceitar o token da empresa suspensa, marcado. */
   permiteOrgSuspensa?: boolean;
+  /** A porta é o `/api/mcp`: aceita o token marcado `aud:mcp`. Só o `/api/mcp` passa isto. */
+  portaDoMcp?: boolean;
+  /** Id do pedido, para a linha de log de quando a leitura do token falha. */
+  requestId?: string;
 }
+
+/**
+ * O que quem chama lê quando o acesso não pôde ser conferido por falha NOSSA (a
+ * leitura do token não respondeu). Não é recusa do token: vale tentar de novo.
+ * O detalhe técnico fica no log, com o `request_id` do pedido.
+ */
+export const ACESSO_NAO_VALIDADO_AGORA = "Could not validate access right now. Try again in a moment.";
 
 export class McpAuthError extends Error {
   constructor(
@@ -83,12 +104,25 @@ function scopesRole(scopes: string[]): Role {
   return papel ?? "agent";
 }
 
+const PREFIXO_DE_MODULO = "actor:module:";
+const SLUG_DE_MODULO = /^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]\/[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/;
+
+/** O `<publisher>/<name>` do escopo `actor:module:…`; escopo malformado não é módulo (`null`). */
+function moduloDosEscopos(scopes: string[]): string | null {
+  const escopo = scopes.find((s) => s.startsWith(PREFIXO_DE_MODULO));
+  if (!escopo) return null;
+  const slug = escopo.slice(PREFIXO_DE_MODULO.length);
+  return SLUG_DE_MODULO.test(slug) ? slug : null;
+}
+
 /**
  * Exportada para teste: é a função que decide se quem chamou é uma pessoa, um
  * agente ou uma integração — e essa decisão vira coluna com FK e vira gate de
  * canal. Uma regressão aqui não aparece como erro de tipo em lugar nenhum.
  */
 export function deriveActor(scopes: string[], tokenId: string): Actor {
+  const slugDoModulo = moduloDosEscopos(scopes);
+  if (slugDoModulo) return { type: "module", id: tokenId, slug: slugDoModulo };
   const isAiAgent = scopes.includes("actor:ai_agent");
   const role = scopesRole(scopes);
   if (isAiAgent) {
@@ -113,7 +147,14 @@ export function extractBearer(authHeader: string | null): string | null {
 /** Por que um `dsk_...` não validou — neutro, sem código MCP nem HTTP status. */
 export class ApiTokenError extends Error {
   constructor(
-    public readonly reason: "malformed" | "not_found" | "revoked" | "expired" | "lookup_failed" | "org_suspended",
+    public readonly reason:
+      | "malformed"
+      | "not_found"
+      | "revoked"
+      | "expired"
+      | "lookup_failed"
+      | "org_suspended"
+      | "wrong_audience",
     message: string,
   ) {
     super(message);
@@ -125,8 +166,11 @@ export interface ResolvedApiToken {
   id: string;
   organizationId: string;
   scopes: string[];
-  /** `api_tokens.created_by` — quem provisionou o token. `uuid not null` no schema. */
-  createdBy: string;
+  /**
+   * `api_tokens.created_by` — quem provisionou o token. Nulo no token de módulo (o dono é a instalação;
+   * a CHECK `api_tokens_dono_check` garante pessoa OU instalação). Nenhum consumidor pode assumir não-nulo.
+   */
+  createdBy: string | null;
   /** Ver `McpAuthResult.orgSuspensa`. Só aparece com `permiteOrgSuspensa`. */
   orgSuspensa?: true;
 }
@@ -166,7 +210,12 @@ export async function resolveApiToken(
     .maybeSingle();
 
   if (error) {
-    throw new ApiTokenError("lookup_failed", `Token lookup failed: ${error.message}`);
+    logger.error("[mcp.auth] a leitura do token falhou", {
+      ...(opcoes.requestId ? { request_id: opcoes.requestId } : {}),
+      error: error.message.slice(0, 500),
+      ...(error.code ? { code: error.code } : {}),
+    });
+    throw new ApiTokenError("lookup_failed", ACESSO_NAO_VALIDADO_AGORA);
   }
   if (!data) {
     throw new ApiTokenError("not_found", "Token not recognized.");
@@ -186,6 +235,11 @@ export async function resolveApiToken(
   if (orgSuspensa && !opcoes.permiteOrgSuspensa) {
     throw new ApiTokenError("org_suspended", "Organization suspended.");
   }
+  const scopes = parseScopes(data.scopes);
+  // Token de conexão OAuth fora do `/api/mcp`: recusa antes de registrar uso.
+  if (scopes.includes(ESCOPO_SO_MCP) && !opcoes.portaDoMcp) {
+    throw new ApiTokenError("wrong_audience", "This token only works on the MCP endpoint (/api/mcp).");
+  }
 
   supabase
     .from("api_tokens")
@@ -199,8 +253,8 @@ export async function resolveApiToken(
   return {
     id: data.id,
     organizationId: data.organization_id,
-    scopes: parseScopes(data.scopes),
-    createdBy: data.created_by,
+    scopes,
+    createdBy: data.created_by ?? null,
     ...(orgSuspensa ? { orgSuspensa: true as const } : {}),
   };
 }
@@ -241,6 +295,10 @@ export async function validateBearerToken(
         // Token VÁLIDO: nem chute nem token morto. Debitar o balde trancaria a
         // integração do cliente por minutos depois da reativação.
         throw new McpAuthError(-32002, 403, err.message, "org_suspended");
+      }
+      if (err.reason === "wrong_audience") {
+        // Também VÁLIDO, só que para outra porta: 403 sem debitar balde.
+        throw new McpAuthError(-32002, 403, err.message);
       }
       if (err.reason !== "lookup_failed") {
         // Chute (malformado/desconhecido) debita o balde por ORIGEM; token real

@@ -19,6 +19,9 @@
  *
  * 3. **"SEM DATA" TAMBÉM É BALDE, NÃO EXCEÇÃO.** Sem `expected_close_date` não
  *    há mês para onde projetar; o valor continua visível, só sem cronograma.
+ *    Já o negócio aberto com data que PASSOU continua no mês dele: `vencidos` é
+ *    um recorte do que os meses já somam, para quem lê ver quanto da previsão
+ *    depende de data que não se cumpriu. Não é balde novo e não se soma a nada.
  *
  * 4. **DUAS PARCELAS, NUNCA UM TOTAL.** Quem vende setup + mensalidade guarda o
  *    setup em `value_cents` e a mensalidade em `recurring_value_cents` (fatia 1
@@ -44,6 +47,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { ApiError } from "@/lib/api/types";
 import { PERIODICIDADE_PADRAO } from "@/lib/leads/valor-recorrente";
+import { dataIsoNoFuso, fusoDaOrganizacao } from "@/lib/propostas/data-no-fuso";
+import { lerPaginado } from "@/lib/supabase/pagina";
 
 export type FonteDeProbabilidade = "etapa" | "ia_quando_houver";
 
@@ -136,6 +141,12 @@ export interface Previsao {
   meses: FaixaDeMes[];
   /** Por moeda. NUNCA um total único: moeda diferente não soma. */
   totais: Balde[];
+  /**
+   * ⚠️ JÁ INCLUÍDOS em `meses` e `totais`: somar de novo conta em dobro. Por moeda,
+   * os negócios dos meses cuja data prevista é ANTERIOR a hoje (a de hoje não venceu).
+   * Quem está em `sem_probabilidade` não entra aqui, porque também não está nos meses.
+   */
+  vencidos: Balde[];
   /** Negócios abertos sem data prevista — valor visível, cronograma ausente. */
   sem_data: Balde[];
   /**
@@ -273,13 +284,18 @@ const DATA_VALIDA = /^\d{4}-\d{2}-\d{2}$/;
 export function previsao(
   leadsAbertos: readonly LeadDaPrevisao[],
   etapas: readonly EtapaDaPrevisao[],
-  opcoes: { fonte: FonteDeProbabilidade },
+  opcoes: {
+    fonte: FonteDeProbabilidade;
+    /** O dia de hoje no fuso da ORGANIZAÇÃO, `"YYYY-MM-DD"`. */
+    hoje: string;
+  },
 ): Previsao {
   const fonte = opcoes.fonte === "ia_quando_houver" ? "ia_quando_houver" : "etapa";
   const porId = new Map(etapas.map((e) => [e.id, e]));
 
   const meses = new Map<string, FaixaDeMes>();
   const totais = new Map<string, Balde>();
+  const vencidos = new Map<string, Balde>();
   const semData = new Map<string, Balde>();
   const semProbabilidade = new Map<string, Balde>();
   const recorrenciaNaoMensal = new Map<string, RecorrenciaForaDoMes>();
@@ -347,6 +363,9 @@ export function previsao(
     const faixa = meses.get(chave) ?? { ...baldeVazio(moeda), mes };
     somar(faixa, unico, recorrenteMensal);
     meses.set(chave, faixa);
+
+    // Datas ISO comparam como texto. `<`: o que vence hoje ainda pode fechar hoje.
+    if (data < opcoes.hoje) somar(acumular(vencidos, moeda), unico, recorrenteMensal);
   }
 
   // Baldes de moedas diferentes nunca se misturam: a ordem é a da moeda, e a
@@ -359,6 +378,7 @@ export function previsao(
       (a, b) => ordenar(a, b) || a.mes.localeCompare(b.mes),
     ),
     totais: [...totais.values()].sort(ordenar),
+    vencidos: [...vencidos.values()].sort(ordenar),
     sem_data: [...semData.values()].sort(ordenar),
     sem_probabilidade: [...semProbabilidade.values()].sort(ordenar),
     recorrencia_nao_mensal: [...recorrenciaNaoMensal.values()].sort(ordenar),
@@ -385,13 +405,25 @@ export function fontePrevisao(settings: unknown): FonteDeProbabilidade {
 }
 
 /**
+ * A previsão de um funil como `carregarPrevisao` a entrega.
+ *
+ * `truncado` aparece SÓ quando a leitura não conseguiu provar o fim da carteira
+ * (mais que o teto de páginas de `lib/supabase/pagina.ts`): a soma é então de um
+ * recorte e quem a mostra tem de dizer. Ausente quando o fim foi provado — a
+ * resposta de um funil comum não ganha campo nenhum.
+ */
+export type PrevisaoCarregada = Previsao & { pipeline_id: string; truncado?: true };
+
+/**
  * Carrega e calcula a previsão de UM funil.
  *
- * ⚠️ O CLIENTE É O QUE O CHAMADOR PASSAR. Na rota REST ele é o de SESSÃO, e
- * isso é o que faz valer `visibility_mode = "own"` (migration 0036): um
- * cliente admin furaria o isolamento e devolveria a previsão dos outros
- * atendentes. Este módulo não escolhe o cliente — só o usa, com o filtro
- * explícito de organização por convenção do repo.
+ * ⚠️ O CLIENTE É O QUE O CHAMADOR PASSAR. Na rota REST, pela sessão, ele é o de
+ * SESSÃO, e isso é o que faz valer `visibility_mode = "own"` (migration 0036):
+ * um cliente admin furaria o isolamento e devolveria a previsão dos outros
+ * atendentes. Pelo token (papel admin) a rota passa o cliente admin de
+ * propósito, e a leitura é da organização inteira. Este módulo não escolhe o
+ * cliente — só o usa, com o filtro explícito de organização por convenção do
+ * repo.
  *
  * Lança `ApiError(404)` quando o funil não é desta organização — mesma resposta
  * de um funil inexistente, porque dizer "existe, mas não é seu" já vaza.
@@ -399,7 +431,7 @@ export function fontePrevisao(settings: unknown): FonteDeProbabilidade {
 export async function carregarPrevisao(
   supabase: SupabaseClient,
   entrada: { organizationId: string; pipelineId: string; requestId: string },
-): Promise<Previsao & { pipeline_id: string }> {
+): Promise<PrevisaoCarregada> {
   const { organizationId, pipelineId, requestId } = entrada;
 
   const { data: funil, error: funilErr } = await supabase
@@ -413,7 +445,15 @@ export async function carregarPrevisao(
 
   const fonte = fontePrevisao(funil.settings);
 
-  const [etapasRes, leadsRes, scoresRes] = await Promise.all([
+  // ─── LEITURA PAGINADA (#4322) ──────────────────────────────────────────────
+  // O PostgREST corta TODA resposta em `max_rows` (1000, `supabase/config.toml`)
+  // sem erro: sem `.range()` a previsão somava um pedaço arbitrário da carteira
+  // e a tela a apresentava como inteira. `lerPaginado` lê por páginas, prova o
+  // fim pelo `count` exato e devolve `truncado` quando não consegue — mesmo
+  // padrão do quadro do funil (#4321). A ordem é estável (`id` desempata) para
+  // uma linha não trocar de página entre uma leitura e a seguinte.
+  const [fuso, etapasRes, leadsLidos, scoresLidos] = await Promise.all([
+    fusoDaOrganizacao(supabase, organizationId),
     supabase
       .from("crm_stages")
       .select("id, name, is_won, is_lost, win_probability")
@@ -421,41 +461,64 @@ export async function carregarPrevisao(
       .eq("pipeline_id", pipelineId)
       .eq("is_archived", false)
       .order("position", { ascending: true }),
-    supabase
-      .from("crm_leads")
-      .select(
-        "id, stage_id, status, value_cents, currency, expected_close_date, " +
-          "recurring_value_cents, recurring_period, recurring_months",
-      )
-      .eq("organization_id", organizationId)
-      .eq("pipeline_id", pipelineId)
-      .eq("status", "open")
-      .order("position_in_stage", { ascending: true }),
+    lerPaginado<LeadDaPrevisao>((inicio, fim, contar) =>
+      supabase
+        .from("crm_leads")
+        .select<string, LeadDaPrevisao>(
+          "id, stage_id, status, value_cents, currency, expected_close_date, " +
+            "recurring_value_cents, recurring_period, recurring_months",
+          contar ? { count: "exact" } : undefined,
+        )
+        .eq("organization_id", organizationId)
+        .eq("pipeline_id", pipelineId)
+        .eq("status", "open")
+        .order("id", { ascending: true })
+        .range(inicio, fim),
+    ),
+    // Os scores são lidos SÓ para a fonte `ia_quando_houver`, e SÓ os dos
+    // negócios abertos DESTE funil: `crm_lead_scores` não tem `pipeline_id`, então
+    // o filtro passa pelo embed `crm_leads!inner` (FK `lead_id`, 1:1). Sem ele a
+    // leitura trazia a organização inteira — outros funis gastavam as páginas e o
+    // corte caía sobre os scores que a previsão precisa.
     fonte === "ia_quando_houver"
-      ? supabase
-          .from("crm_lead_scores")
-          .select("lead_id, ai_probability")
-          .eq("organization_id", organizationId)
-      : Promise.resolve({ data: null, error: null }),
+      ? lerPaginado<{ lead_id: string; ai_probability: number | null }>((inicio, fim, contar) =>
+          supabase
+            .from("crm_lead_scores")
+            .select<string, { lead_id: string; ai_probability: number | null }>(
+              "lead_id, ai_probability, crm_leads!inner(pipeline_id, status)",
+              contar ? { count: "exact" } : undefined,
+            )
+            .eq("organization_id", organizationId)
+            .eq("crm_leads.pipeline_id", pipelineId)
+            .eq("crm_leads.status", "open")
+            .order("lead_id", { ascending: true })
+            .range(inicio, fim),
+        )
+      : Promise.resolve({ linhas: [], truncado: false, erro: null }),
   ]);
 
   if (etapasRes.error) throw new Error(etapasRes.error.message);
-  if (leadsRes.error) throw new Error(leadsRes.error.message);
-  if (scoresRes.error) throw new Error(scoresRes.error.message);
+  if (leadsLidos.erro) throw new Error(leadsLidos.erro);
+  if (scoresLidos.erro) throw new Error(scoresLidos.erro);
 
   const probabilidadesDaIa = new Map<string, number | null>();
-  for (const linha of (scoresRes.data ?? []) as Array<{
-    lead_id: string;
-    ai_probability: number | null;
-  }>) {
+  for (const linha of scoresLidos.linhas) {
     probabilidadesDaIa.set(linha.lead_id, linha.ai_probability);
   }
 
   const etapas = (etapasRes.data ?? []) as unknown as EtapaDaPrevisao[];
-  const leads = ((leadsRes.data ?? []) as unknown as LeadDaPrevisao[]).map((l) => ({
+  const leads = leadsLidos.linhas.map((l) => ({
     ...l,
     ai_probability: probabilidadesDaIa.get(l.id) ?? null,
   }));
 
-  return { pipeline_id: funil.id, ...previsao(leads, etapas, { fonte }) };
+  // Score cortado também é recorte: o negócio sem score cai em silêncio para a
+  // probabilidade da etapa, então o aviso vale para as duas leituras.
+  const truncado = leadsLidos.truncado || scoresLidos.truncado;
+
+  return {
+    pipeline_id: funil.id,
+    ...previsao(leads, etapas, { fonte, hoje: dataIsoNoFuso(new Date(), fuso) }),
+    ...(truncado ? { truncado: true as const } : {}),
+  };
 }

@@ -31,7 +31,7 @@ it("espera o lock por organização/conversa antes do INSERT e confirma o evento
     "commit",
   ]);
   expect(query).toHaveBeenNthCalledWith(2, expect.any(String), [
-    `human-case:${ids.tenantId}:${ids.conversationId}`,
+    `agent_case:${ids.tenantId}:${ids.conversationId}`,
   ]);
   expect(query).toHaveBeenNthCalledWith(
     3,

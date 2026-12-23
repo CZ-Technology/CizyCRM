@@ -51,6 +51,7 @@ function previsao(balde: ReturnType<typeof baldeDe>): PrevisaoDoFunil {
     fonte: "etapa",
     meses: [{ ...balde, mes: "2026-10" }],
     totais: [balde],
+    vencidos: [],
     sem_data: [balde],
     sem_probabilidade: [balde],
     recorrencia_nao_mensal: [],
@@ -133,5 +134,48 @@ describe("painel de previsão em Métricas", () => {
     const texto = semNbsp(document.body.textContent ?? "");
     expect(texto).toContain("Recorrência fora do mensal — não entra na projeção por mês");
     expect(texto).toContain("BRL: R$ 1.200,00 · 1 negócios");
+  });
+
+  it("⭐ previsão de um recorte avisa na tela (#4322); a completa não ganha aviso", () => {
+    dados = { ...previsao(baldeDe("BRL", 100_000, 50_000)), truncado: true };
+    const { unmount } = render(<PrevisaoPanel />);
+    expect(screen.getByTestId("previsao-truncada").textContent).toContain(
+      "Os valores abaixo são parciais.",
+    );
+    unmount();
+
+    dados = previsao(baldeDe("BRL", 100_000, 50_000));
+    render(<PrevisaoPanel />);
+    expect(screen.queryByTestId("previsao-truncada")).toBeNull();
+  });
+
+  it("vencidos aparecem por moeda, com as duas parcelas, ditos como já somados acima", () => {
+    dados = {
+      ...previsao(baldeDe("BRL", 300_000, 150_000)),
+      vencidos: [baldeDe("BRL", 200_000, 100_000, 50_000, 25_000), baldeDe("PYG", 25_000_000, 12_500_000)],
+    };
+    const { unmount } = render(<PrevisaoPanel />);
+    const bloco = semNbsp(screen.getByTestId("previsao-vencidos").textContent ?? "");
+    expect(bloco).toBe(
+      "Data prevista já passou — estes negócios já estão somados nos meses acima" +
+        "BRL: R$ 1.000,00 · bruto R$ 2.000,00 · 2 negócios · recorrência mensal: Ponderado R$ 250,00 · Bruto R$ 500,00" +
+        "PYG: Gs. 125.000 · bruto Gs. 250.000 · 2 negócios",
+    );
+    unmount();
+
+    dados = previsao(baldeDe("BRL", 300_000, 150_000));
+    render(<PrevisaoPanel />);
+    expect(screen.queryByTestId("previsao-vencidos")).toBeNull();
+  });
+
+  it("vencidos de uma moeda só também aparecem", () => {
+    dados = {
+      ...previsao(baldeDe("BRL", 300_000, 150_000)),
+      vencidos: [baldeDe("BRL", 200_000, 100_000)],
+    };
+    render(<PrevisaoPanel />);
+    expect(semNbsp(screen.getByTestId("previsao-vencidos").textContent ?? "")).toContain(
+      "BRL: R$ 1.000,00 · bruto R$ 2.000,00 · 2 negócios",
+    );
   });
 });
